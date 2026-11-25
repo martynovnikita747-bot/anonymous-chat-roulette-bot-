@@ -1,0 +1,932 @@
+import logging
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+import json
+from datetime import datetime
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# Токен бота
+TOKEN = "your token"
+
+# Номер телефона для донатов (Т-Банк)
+DONATION_PHONE = "your number"
+DONATION_CARD = "your number card"  # Ваша карта 
+
+# ID администратора для уведомлений
+ADMIN_ID =   # Ваш Telegram ID
+
+# Файлы для хранения данных
+DATA_FILE = 'bot_data.json'
+DONATIONS_FILE = 'donations.json'
+
+# Глобальные переменные состояния
+waiting_for_partner = set()  # Пользователи в поиске
+active_chats = {}  # Активные чаты: {user_id: partner_id}
+user_data = {}  # Данные пользователей
+donations_data = {}  # Данные о донатах
+application = None  # Будет инициализирован позже
+
+class UserData:
+    def __init__(self, user_id, username, first_name):
+        self.user_id = user_id
+        self.username = username
+        self.first_name = first_name
+        self.partner_id = None
+        self.in_chat = False
+        self.search_start_time = None
+        self.blocked_users = set()
+        self.reports = 0
+        self.total_donated = 0
+        self.donation_count = 0
+
+def load_data():
+    global user_data
+    try:
+        with open(DATA_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            for user_id, user_info in data.items():
+                user = UserData(
+                    user_id=int(user_id),
+                    username=user_info.get('username'),
+                    first_name=user_info.get('first_name')
+                )
+                user.partner_id = user_info.get('partner_id')
+                user.in_chat = user_info.get('in_chat', False)
+                user.blocked_users = set(user_info.get('blocked_users', []))
+                user.reports = user_info.get('reports', 0)
+                user.total_donated = user_info.get('total_donated', 0)
+                user.donation_count = user_info.get('donation_count', 0)
+                user_data[int(user_id)] = user
+    except FileNotFoundError:
+        logger.info("Файл с данными не найден, создаем новый")
+    except Exception as e:
+        logger.error(f"Ошибка при загрузке данных: {e}")
+
+def save_data():
+    try:
+        data = {}
+        for user_id, user in user_data.items():
+            data[str(user_id)] = {
+                'username': user.username,
+                'first_name': user.first_name,
+                'partner_id': user.partner_id,
+                'in_chat': user.in_chat,
+                'blocked_users': list(user.blocked_users),
+                'reports': user.reports,
+                'total_donated': user.total_donated,
+                'donation_count': user.donation_count
+            }
+        with open(DATA_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"Ошибка при сохранении данных: {e}")
+
+def load_donations():
+    global donations_data
+    try:
+        with open(DONATIONS_FILE, 'r', encoding='utf-8') as f:
+            donations_data = json.load(f)
+    except FileNotFoundError:
+        donations_data = {'total': 0, 'donations': []}
+        save_donations()
+    except Exception as e:
+        logger.error(f"Ошибка при загрузке донатов: {e}")
+
+def save_donations():
+    try:
+        with open(DONATIONS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(donations_data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"Ошибка при сохранении донатов: {e}")
+
+def get_or_create_user(user_id, username, first_name):
+    if user_id not in user_data:
+        user_data[user_id] = UserData(user_id, username, first_name)
+        save_data()
+    return user_data[user_id]
+
+# ---------- Обработчики команд (основные) ----------
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    get_or_create_user(user.id, user.username, user.first_name)
+    welcome_text = (
+        f"👋 Привет, {user.first_name}!\n\n"
+        "Это бот для анонимного общения. Здесь ты можешь:\n"
+        "🔸 Найти случайного собеседника\n"
+        "🔸 Общаться анонимно\n"
+        "🔸 В любой момент прервать диалог\n\n"
+        "⬇️ Выбери действие или используй /help для списка команд:"
+    )
+    keyboard = [
+        [InlineKeyboardButton("🔍 Найти собеседника", callback_data="search")],
+        [InlineKeyboardButton("ℹ️ О боте", callback_data="info")],
+        [InlineKeyboardButton("⚙️ Настройки", callback_data="settings")],
+        [InlineKeyboardButton("📋 Команды", callback_data="help")],
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")]
+    ]
+    await update.message.reply_text(welcome_text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    help_text = (
+        f"📋 **Справка по командам бота**\n\n"
+        f"👋 Привет, {user.first_name}! Вот список всех доступных команд:\n\n"
+        "**Основные команды:**\n"
+        "• /start - Запустить бота и показать главное меню\n"
+        "• /help - Показать это сообщение со справкой\n\n"
+        "**Команды для общения:**\n"
+        "• /search - Найти случайного собеседника\n"
+        "• /stop - Завершить текущий диалог\n"
+        "• /next - Завершить текущий диалог и сразу найти нового собеседника\n"
+        "• /cancel - Отменить поиск собеседника\n\n"
+        "**Команды модерации:**\n"
+        "• /report - Пожаловаться на текущего собеседника\n"
+        "• /block - Заблокировать текущего собеседника\n\n"
+        "**Информационные команды:**\n"
+        "• /info - Информация о боте и правилах общения\n"
+        "• /stats - Показать вашу статистику общения\n"
+        "• /settings - Открыть настройки\n"
+        "• /donate - Поддержать автора донатом\n"
+        "• /top - Топ донатеров\n\n"
+        "**Как пользоваться ботом:**\n"
+        "1️⃣ Нажми /search или кнопку '🔍 Найти собеседника'\n"
+        "2️⃣ Дождись, пока бот найдет собеседника\n"
+        "3️⃣ Общайся анонимно!\n"
+        "4️⃣ Для завершения диалога используй /stop\n\n"
+        f"💰 **Поддержка:** Т-Банк {DONATION_PHONE}\n\n"
+        "Приятного общения! 🌟"
+    )
+    keyboard = [
+        [InlineKeyboardButton("◀️ В главное меню", callback_data="back_to_main")],
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")]
+    ]
+    await update.message.reply_text(help_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+# Команды-обертки для поиска и управления чатом
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /search"""
+    user_id = update.effective_user.id
+    if user_id in active_chats:
+        keyboard = [[InlineKeyboardButton("❌ Завершить текущий чат", callback_data="stop_chat")]]
+        await update.message.reply_text(
+            "Вы уже находитесь в чате! Сначала завершите текущий диалог.",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return
+    if user_id not in waiting_for_partner:
+        waiting_for_partner.add(user_id)
+        if user_id in user_data:
+            user_data[user_id].search_start_time = datetime.now()
+        await try_match_users()
+        keyboard = [[InlineKeyboardButton("❌ Отменить поиск", callback_data="stop_search")]]
+        await update.message.reply_text(
+            "🔍 Ищем собеседника...\n\nКак только найдется подходящий человек, я сразу вас соединю!",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await update.message.reply_text("Вы уже в поиске собеседника!")
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /stop"""
+    user_id = update.effective_user.id
+    if user_id in active_chats:
+        partner_id = active_chats[user_id]
+        await stop_chat_by_id(user_id, partner_id)
+        await update.message.reply_text("✅ Чат завершен.", reply_markup=get_main_keyboard())
+    else:
+        await update.message.reply_text("Вы не находитесь в чате!", reply_markup=get_main_keyboard())
+
+async def next_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /next"""
+    user_id = update.effective_user.id
+    if user_id in active_chats:
+        partner_id = active_chats[user_id]
+        await stop_chat_by_id(user_id, partner_id)
+    waiting_for_partner.add(user_id)
+    await try_match_users()
+    await update.message.reply_text(
+        "🔍 Ищем нового собеседника...",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Отменить поиск", callback_data="stop_search")
+        ]])
+    )
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /cancel - отмена поиска"""
+    user_id = update.effective_user.id
+    if user_id in waiting_for_partner:
+        waiting_for_partner.remove(user_id)
+        await update.message.reply_text("Поиск отменен.", reply_markup=get_main_keyboard())
+    elif user_id in active_chats:
+        await update.message.reply_text("Вы уже в чате! Используйте /stop для завершения.", reply_markup=get_main_keyboard())
+    else:
+        await update.message.reply_text("Нет активного поиска или чата.", reply_markup=get_main_keyboard())
+
+async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /info"""
+    info_text = (
+        "ℹ️ **О боте для анонимного общения**\n\n"
+        "Этот бот позволяет вам общаться с random собеседниками полностью анонимно.\n\n"
+        "📋 **Правила:**\n"
+        "• Никаких оскорблений и спама\n"
+        "• Не передавайте личную информацию\n"
+        "• Уважайте собеседника\n\n"
+        "🛡 **Модерация:**\n"
+        "• Жалобы (/report) обрабатываются автоматически\n"
+        "• При 3+ жалобах пользователь получает предупреждение\n"
+        "• Блокировка (/block) добавляет пользователя в черный список\n\n"
+        "🌟 **Особенности:**\n"
+        "• Полная анонимность\n"
+        "• Мгновенный поиск собеседника\n"
+        "• Удобное меню с кнопками\n"
+        "• Сохранение статистики\n\n"
+        f"💰 **Поддержка:** Т-Банк {DONATION_PHONE}\n\n"
+        "Используй /help для просмотра всех команд!"
+    )
+    keyboard = [[InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")],
+                [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]]
+    await update.message.reply_text(info_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /stats"""
+    user_id = update.effective_user.id
+    u = user_data.get(user_id)
+    if u:
+        stats_text = (
+            "📊 **Ваша статистика**\n\n"
+            f"👤 Имя: {u.first_name}\n"
+            f"🆔 ID: {u.user_id}\n"
+            f"📝 Всего диалогов: {u.reports}\n"
+            f"🚫 Заблокировано: {len(u.blocked_users)}\n"
+            f"💰 Сумма донатов: {u.total_donated} ₽\n"
+            f"🎁 Количество донатов: {u.donation_count}\n"
+        )
+        if user_id in active_chats:
+            stats_text += f"\n💬 Статус: В активном чате"
+        elif user_id in waiting_for_partner:
+            stats_text += f"\n🔍 Статус: В поиске"
+        else:
+            stats_text += f"\n💤 Статус: Ожидание"
+    else:
+        stats_text = "📊 У вас пока нет статистики. Начните общение!"
+    keyboard = [[InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]]
+    await update.message.reply_text(stats_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+# ---------- Donate handlers ----------
+async def donate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    donate_text = (
+        "💰 **Поддержать автора**\n\n"
+        "Привет! Если тебе нравится этот бот и ты хочешь поддержать его развитие,\n"
+        "ты можешь отправить донат. Все средства пойдут на:\n"
+        "• Оплату сервера для бота\n"
+        "• Разработку новых функций\n"
+        "• Кофе автору ☕\n\n"
+        "💳 **Способ оплаты:**\n"
+        f"📱 **Перевод на карту Т-Банка**\n"
+        f"• Номер телефона: `{DONATION_PHONE}`\n"
+        f"• Карта: `{DONATION_CARD}`\n"
+        "• Получатель: **Дмитрий**\n\n"
+        "📱 **Как отправить донат:**\n"
+        "1. Открой приложение Т-Банка\n"
+        "2. Нажми 'Перевод по номеру телефона'\n"
+        f"3. Введи номер: `{DONATION_PHONE}`\n"
+        "4. Укажи сумму и подтверди перевод\n"
+        "5. После перевода напиши мне в ответном сообщении сумму\n\n"
+        "📊 **Статистика донатов:**\n"
+        f"• Всего собрано: {donations_data.get('total', 0)} ₽\n"
+        f"• Количество донатов: {len(donations_data.get('donations', []))}\n\n"
+        "🏆 **Топ донатеров:**\n"
+    )
+    if donations_data.get('donations'):
+        sorted_donations = sorted(donations_data['donations'], key=lambda x: x['amount'], reverse=True)[:5]
+        for i, donation in enumerate(sorted_donations, 1):
+            name = donation.get('name', 'Аноним')
+            amount = donation.get('amount', 0)
+            donate_text += f"{i}. {name} - {amount} ₽\n"
+    else:
+        donate_text += "Пока нет донатов. Будь первым! 🎉\n"
+    donate_text += "\n⬇️ **Выбери сумму для доната:**"
+    keyboard = [
+        [InlineKeyboardButton("100 ₽", callback_data="donate_100"),
+         InlineKeyboardButton("300 ₽", callback_data="donate_300"),
+         InlineKeyboardButton("500 ₽", callback_data="donate_500")],
+        [InlineKeyboardButton("1000 ₽", callback_data="donate_1000"),
+         InlineKeyboardButton("Другая сумма", callback_data="donate_custom")],
+        [InlineKeyboardButton("🏆 Топ донатеров", callback_data="top")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await update.message.reply_text(donate_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    top_text = "🏆 **Топ донатеров**\n\n"
+    if donations_data.get('donations'):
+        sorted_donations = sorted(donations_data['donations'], key=lambda x: x['amount'], reverse=True)[:10]
+        for i, donation in enumerate(sorted_donations, 1):
+            name = donation.get('name', 'Аноним')
+            amount = donation.get('amount', 0)
+            medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else "📌"
+            top_text += f"{medal} {i}. {name} - {amount} ₽\n"
+        top_text += f"\n💰 Всего собрано: {donations_data.get('total', 0)} ₽"
+    else:
+        top_text += "Пока нет донатов. Будь первым! 🎉"
+    keyboard = [
+        [InlineKeyboardButton("💰 Сделать донат", callback_data="donate")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await update.message.reply_text(top_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+# ---------- Callback обработчики ----------
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    get_or_create_user(user.id, user.username, user.first_name)
+    if query.data == "search":
+        await start_searching(update, context)
+    elif query.data == "stop_search":
+        await stop_searching(update, context)
+    elif query.data == "stop_chat":
+        await stop_chat(update, context)
+    elif query.data == "next":
+        await next_partner(update, context)
+    elif query.data == "info":
+        await show_info(update, context)
+    elif query.data == "settings":
+        await show_settings(update, context)
+    elif query.data == "help":
+        await show_help(update, context)
+    elif query.data == "donate":
+        await show_donate(update, context)
+    elif query.data == "top":
+        await show_top(update, context)
+    elif query.data.startswith("donate_"):
+        await process_donate_preset(update, context)
+    elif query.data == "back_to_main":
+        await back_to_main(update, context)
+
+async def start_searching(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    user_id = user.id
+    if user_id in active_chats:
+        keyboard = [[InlineKeyboardButton("❌ Завершить текущий чат", callback_data="stop_chat")]]
+        await query.edit_message_text(
+            "Вы уже находитесь в чате! Сначала завершите текущий диалог.",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return
+    if user_id not in waiting_for_partner:
+        waiting_for_partner.add(user_id)
+        if user_id in user_data:
+            user_data[user_id].search_start_time = datetime.now()
+        await try_match_users()
+        keyboard = [[InlineKeyboardButton("❌ Отменить поиск", callback_data="stop_search")]]
+        await query.edit_message_text(
+            "🔍 Ищем собеседника...\n\nКак только найдется подходящий человек, я сразу вас соединю!",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await query.edit_message_text("Вы уже в поиске собеседника!")
+
+async def stop_searching(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if user_id in waiting_for_partner:
+        waiting_for_partner.remove(user_id)
+    await query.edit_message_text("Поиск остановлен. Возвращаю в главное меню.", reply_markup=get_main_keyboard())
+
+async def try_match_users():
+    global application
+    if len(waiting_for_partner) >= 2:
+        users = list(waiting_for_partner)[:2]
+        user1_id, user2_id = users[0], users[1]
+        waiting_for_partner.discard(user1_id)
+        waiting_for_partner.discard(user2_id)
+        active_chats[user1_id] = user2_id
+        active_chats[user2_id] = user1_id
+        if user1_id in user_data:
+            user_data[user1_id].in_chat = True
+            user_data[user1_id].partner_id = user2_id
+        if user2_id in user_data:
+            user_data[user2_id].in_chat = True
+            user_data[user2_id].partner_id = user1_id
+        save_data()
+        await notify_users_about_match(user1_id, user2_id)
+
+async def notify_users_about_match(user1_id, user2_id):
+    global application
+    keyboard = [
+        [InlineKeyboardButton("❌ Завершить диалог", callback_data="stop_chat")],
+        [InlineKeyboardButton("➡️ Следующий", callback_data="next")],
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    text = ("✅ Собеседник найден! Можете начинать общение.\n\n"
+            "Правила чата:\n"
+            "• Будьте вежливы\n"
+            "• Не передавайте личную информацию\n"
+            "• Можно завершить диалог в любой момент\n\n"
+            f"Если нравится бот, поддержи автора переводом на Т-Банк {DONATION_PHONE}")
+    try:
+        await application.bot.send_message(chat_id=user1_id, text=text, reply_markup=reply_markup)
+    except Exception as e:
+        logger.error(f"Ошибка уведомления {user1_id}: {e}")
+    try:
+        await application.bot.send_message(chat_id=user2_id, text=text, reply_markup=reply_markup)
+    except Exception as e:
+        logger.error(f"Ошибка уведомления {user2_id}: {e}")
+
+async def stop_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if user_id in active_chats:
+        partner_id = active_chats[user_id]
+        await stop_chat_by_id(user_id, partner_id)
+        await query.edit_message_text("✅ Чат завершен. Возвращаю в главное меню.", reply_markup=get_main_keyboard())
+    else:
+        await query.edit_message_text("Вы не находитесь в чате!", reply_markup=get_main_keyboard())
+
+async def stop_chat_by_id(user_id, partner_id):
+    global application
+    if user_id in active_chats:
+        del active_chats[user_id]
+    if partner_id in active_chats:
+        del active_chats[partner_id]
+    if user_id in user_data:
+        user_data[user_id].in_chat = False
+        user_data[user_id].partner_id = None
+    if partner_id in user_data:
+        user_data[partner_id].in_chat = False
+        user_data[partner_id].partner_id = None
+    save_data()
+    try:
+        keyboard = [[InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")]]
+        await application.bot.send_message(
+            chat_id=partner_id,
+            text="👋 Собеседник завершил диалог. Возвращаю в главное меню.\n"
+                 f"Если хочешь поддержать автора, переведи на Т-Банк {DONATION_PHONE}",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    except Exception as e:
+        logger.error(f"Ошибка уведомления партнера {partner_id}: {e}")
+
+async def next_partner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if user_id in active_chats:
+        partner_id = active_chats[user_id]
+        await stop_chat_by_id(user_id, partner_id)
+    waiting_for_partner.add(user_id)
+    await try_match_users()
+    await query.edit_message_text(
+        "🔍 Ищем нового собеседника...",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Отменить поиск", callback_data="stop_search")
+        ]])
+    )
+
+async def show_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    info_text = (
+        "ℹ️ **О боте для анонимного общения**\n\n"
+        "Этот бот позволяет вам общаться с random собеседниками полностью анонимно.\n\n"
+        "📋 **Правила:**\n"
+        "• Никаких оскорблений и спама\n"
+        "• Не передавайте личную информацию\n"
+        "• Уважайте собеседника\n\n"
+        "🛡 **Модерация:**\n"
+        "• Жалобы (/report) обрабатываются автоматически\n"
+        "• При 3+ жалобах пользователь получает предупреждение\n"
+        "• Блокировка (/block) добавляет пользователя в черный список\n\n"
+        "🌟 **Особенности:**\n"
+        "• Полная анонимность\n"
+        "• Мгновенный поиск собеседника\n"
+        "• Удобное меню с кнопками\n"
+        "• Сохранение статистики\n\n"
+        f"💰 **Поддержка:** Т-Банк {DONATION_PHONE}\n\n"
+        "Используй /help для просмотра всех команд!"
+    )
+    keyboard = [
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await query.edit_message_text(info_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def show_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    u = user_data.get(user_id)
+    settings_text = (
+        "⚙️ **Настройки**\n\n"
+        f"📊 **Статистика:**\n"
+        f"• Всего диалогов: {u.reports if u else 0}\n"
+        f"• Заблокировано: {len(u.blocked_users) if u else 0}\n"
+        f"• Сумма донатов: {u.total_donated if u else 0} ₽\n"
+        f"• Количество донатов: {u.donation_count if u else 0}\n\n"
+        "🛡 **Функции:**\n"
+        "• Жалоба на пользователя (/report)\n"
+        "• Блокировка (/block)\n"
+        "• Просмотр статистики (/stats)\n\n"
+        f"💰 **Поддержка:** Т-Банк {DONATION_PHONE}\n"
+        "• Сделать донат (/donate)\n"
+        "• Топ донатеров (/top)"
+    )
+    keyboard = [
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")],
+        [InlineKeyboardButton("🏆 Топ донатеров", callback_data="top")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await query.edit_message_text(settings_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    help_text = (
+        "📋 **Справка по командам бота**\n\n"
+        f"👋 Привет, {user.first_name}! Вот список всех доступных команд:\n\n"
+        "**Основные команды:**\n"
+        "• /start - Запустить бота и показать главное меню\n"
+        "• /help - Показать это сообщение со справкой\n\n"
+        "**Команды для общения:**\n"
+        "• /search - Найти случайного собеседника\n"
+        "• /stop - Завершить текущий диалог\n"
+        "• /next - Завершить текущий диалог и сразу найти нового собеседника\n"
+        "• /cancel - Отменить поиск собеседника\n\n"
+        "**Команды модерации:**\n"
+        "• /report - Пожаловаться на текущего собеседника\n"
+        "• /block - Заблокировать текущего собеседника\n\n"
+        "**Информационные команды:**\n"
+        "• /info - Информация о боте и правилах общения\n"
+        "• /stats - Показать вашу статистику общения\n"
+        "• /settings - Открыть настройки\n"
+        "• /donate - Поддержать автора донатом\n"
+        "• /top - Топ донатеров\n\n"
+        "**Как пользоваться ботом:**\n"
+        "1️⃣ Нажми /search или кнопку '🔍 Найти собеседника'\n"
+        "2️⃣ Дождись, пока бот найдет собеседника\n"
+        "3️⃣ Общайся анонимно!\n"
+        "4️⃣ Для завершения диалога используй /stop\n\n"
+        f"💰 **Поддержка:** Т-Банк {DONATION_PHONE}\n\n"
+        "Приятного общения! 🌟"
+    )
+    keyboard = [
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")],
+        [InlineKeyboardButton("🏆 Топ донатеров", callback_data="top")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await query.edit_message_text(help_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def show_donate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    donate_text = (
+        "💰 **Поддержать автора**\n\n"
+        "💳 **Способ оплаты:**\n"
+        f"📱 **Перевод на карту Т-Банка**\n"
+        f"• Номер телефона: `{DONATION_PHONE}`\n"
+        f"• Карта: `{DONATION_CARD}`\n"
+        "• Получатель: **Дмитрий**\n\n"
+        "📊 **Статистика:**\n"
+        f"• Всего собрано: {donations_data.get('total', 0)} ₽\n"
+        f"• Количество донатов: {len(donations_data.get('donations', []))}\n\n"
+        "🏆 **Топ донатеров:**\n"
+    )
+    if donations_data.get('donations'):
+        sorted_donations = sorted(donations_data['donations'], key=lambda x: x['amount'], reverse=True)[:3]
+        for i, donation in enumerate(sorted_donations, 1):
+            name = donation.get('name', 'Аноним')
+            amount = donation.get('amount', 0)
+            donate_text += f"{i}. {name} - {amount} ₽\n"
+    else:
+        donate_text += "Пока нет донатов. Будь первым! 🎉\n"
+    donate_text += "\n⬇️ **Выбери сумму ниже:**"
+    keyboard = [
+        [InlineKeyboardButton("100 ₽", callback_data="donate_100"),
+         InlineKeyboardButton("300 ₽", callback_data="donate_300"),
+         InlineKeyboardButton("500 ₽", callback_data="donate_500")],
+        [InlineKeyboardButton("1000 ₽", callback_data="donate_1000"),
+         InlineKeyboardButton("Другая сумма", callback_data="donate_custom")],
+        [InlineKeyboardButton("🏆 Топ донатеров", callback_data="top")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await query.edit_message_text(donate_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def show_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    top_text = "🏆 **Топ донатеров**\n\n"
+    if donations_data.get('donations'):
+        sorted_donations = sorted(donations_data['donations'], key=lambda x: x['amount'], reverse=True)[:10]
+        for i, donation in enumerate(sorted_donations, 1):
+            name = donation.get('name', 'Аноним')
+            amount = donation.get('amount', 0)
+            medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else "📌"
+            top_text += f"{medal} {i}. {name} - {amount} ₽\n"
+        top_text += f"\n💰 Всего собрано: {donations_data.get('total', 0)} ₽"
+    else:
+        top_text += "Пока нет донатов. Будь первым! 🎉"
+    keyboard = [
+        [InlineKeyboardButton("💰 Сделать донат", callback_data="donate")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")]
+    ]
+    await query.edit_message_text(top_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def process_donate_preset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    if query.data == "donate_custom":
+        await query.edit_message_text(
+            "💰 Введите сумму доната в рублях (только число):\n\n"
+            "Например: 150, 250, 750\n\n"
+            "После перевода напишите сумму в ответном сообщении.\n\n"
+            f"📱 Номер для перевода: `{DONATION_PHONE}`\n\n"
+            "Или нажмите кнопку ниже для отмены:",
+            parse_mode='Markdown',
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("◀️ Отмена", callback_data="donate")
+            ]])
+        )
+        context.user_data['awaiting_donate_amount'] = True
+        return
+    amount = int(query.data.split('_')[1])
+    await show_payment_instructions(update, context, user, amount)
+
+async def show_payment_instructions(update: Update, context: ContextTypes.DEFAULT_TYPE, user, amount):
+    query = update.callback_query
+    payment_text = (
+        f"💰 **Донат на {amount} ₽**\n\n"
+        "📱 **Инструкция по оплате:**\n\n"
+        f"1️⃣ Открой приложение **Т-Банка**\n"
+        f"2️⃣ Нажми **«Перевод по номеру телефона»**\n"
+        f"3️⃣ Введи номер: `{DONATION_PHONE}`\n"
+        f"4️⃣ Укажи сумму **{amount} ₽**\n"
+        f"5️⃣ Подтверди перевод\n\n"
+        "✅ **После перевода:**\n"
+        "Напиши в ответном сообщении **сумму** (например, 100) "
+        "или слово **«оплатил»**, чтобы я записал твой донат в статистику!\n\n"
+        "💡 Если хочешь, чтобы твое имя было в топе, укажи его в сообщении.\n\n"
+        "Спасибо за поддержку! ❤️"
+    )
+    keyboard = [
+        [InlineKeyboardButton("✅ Я оплатил", callback_data=f"paid_{amount}")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="donate")]
+    ]
+    if query:
+        await query.edit_message_text(payment_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await update.message.reply_text(payment_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+    context.user_data['pending_donate'] = {
+        'amount': amount,
+        'user_id': user.id,
+        'username': user.username,
+        'name': user.first_name
+    }
+
+async def process_paid_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    if query.data.startswith("paid_"):
+        amount = int(query.data.split('_')[1])
+        donation = {
+            'user_id': user.id,
+            'name': user.first_name,
+            'username': user.username,
+            'amount': amount,
+            'date': datetime.now().strftime("%d.%m.%Y %H:%M"),
+            'message': 'Оплачено через Т-Банк'
+        }
+        donations_data['donations'].append(donation)
+        donations_data['total'] = donations_data.get('total', 0) + amount
+        save_donations()
+        if user.id in user_data:
+            user_data[user.id].total_donated += amount
+            user_data[user.id].donation_count += 1
+            save_data()
+        thank_you_text = (
+            f"🎉 **Спасибо за поддержку!**\n\n"
+            f"Твой донат {amount} ₽ успешно зарегистрирован!\n\n"
+            "Благодаря таким людям, как ты, бот продолжает развиваться и радовать пользователей.\n\n"
+            "🏆 Ты попал в топ донатеров!\n"
+            f"Посмотреть топ можно по команде /top\n\n"
+            "Еще раз спасибо! ❤️"
+        )
+        keyboard = [
+            [InlineKeyboardButton("🏆 Топ донатеров", callback_data="top")],
+            [InlineKeyboardButton("◀️ В главное меню", callback_data="back_to_main")]
+        ]
+        await query.edit_message_text(thank_you_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"💰 **Новый донат!**\n\n"
+                     f"От: {user.first_name} (@{user.username})\n"
+                     f"Сумма: {amount} ₽\n"
+                     f"Способ: Т-Банк\n"
+                     f"Всего собрано: {donations_data['total']} ₽",
+                parse_mode='Markdown'
+            )
+        except Exception as e:
+            logger.error(f"Не удалось отправить уведомление админу: {e}")
+
+async def back_to_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.edit_message_text("Главное меню. Выберите действие:", reply_markup=get_main_keyboard())
+
+def get_main_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🔍 Найти собеседника", callback_data="search")],
+        [InlineKeyboardButton("ℹ️ О боте", callback_data="info")],
+        [InlineKeyboardButton("⚙️ Настройки", callback_data="settings")],
+        [InlineKeyboardButton("📋 Команды", callback_data="help")],
+        [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+# ---------- Обработчик сообщений ----------
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    text = update.message.text.strip()
+    user = update.effective_user
+
+    # Ожидание суммы доната
+    if context.user_data.get('awaiting_donate_amount'):
+        try:
+            amount = int(text)
+            if amount < 10:
+                await update.message.reply_text("Минимальная сумма доната - 10 ₽. Попробуйте еще раз:")
+                return
+            if amount > 100000:
+                await update.message.reply_text("Максимальная сумма доната - 100 000 ₽. Попробуйте еще раз:")
+                return
+            context.user_data['awaiting_donate_amount'] = False
+            await show_payment_instructions(update, context, user, amount)
+        except ValueError:
+            await update.message.reply_text(
+                "Пожалуйста, введите число (сумму в рублях):\n"
+                f"Например: 150, 250, 750\n\nНомер для перевода: {DONATION_PHONE}"
+            )
+        return
+
+    # Подтверждение оплаты
+    if text.lower() in ['оплатил', 'ok', 'yes', 'done', 'paid', 'оплачено'] or text.isdigit():
+        if context.user_data.get('pending_donate'):
+            pending = context.user_data['pending_donate']
+            amount = pending['amount']
+            if text.isdigit() and int(text) != amount:
+                amount = int(text)
+            donation = {
+                'user_id': user.id,
+                'name': user.first_name,
+                'username': user.username,
+                'amount': amount,
+                'date': datetime.now().strftime("%d.%m.%Y %H:%M"),
+                'message': 'Подтверждено через сообщение'
+            }
+            donations_data['donations'].append(donation)
+            donations_data['total'] = donations_data.get('total', 0) + amount
+            save_donations()
+            if user.id in user_data:
+                user_data[user.id].total_donated += amount
+                user_data[user.id].donation_count += 1
+                save_data()
+            thank_you_text = (
+                f"🎉 **Спасибо за поддержку!**\n\n"
+                f"Твой донат {amount} ₽ успешно зарегистрирован!\n\n"
+                "Благодаря таким людям, как ты, бот продолжает развиваться!\n\n"
+                "🏆 Ты в топе донатеров! Посмотри /top\n\n"
+                "Еще раз спасибо! ❤️"
+            )
+            keyboard = [
+                [InlineKeyboardButton("🏆 Топ донатеров", callback_data="top")],
+                [InlineKeyboardButton("◀️ В главное меню", callback_data="back_to_main")]
+            ]
+            await update.message.reply_text(thank_you_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
+            context.user_data['pending_donate'] = None
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=f"💰 **Новый донат!**\n\n"
+                         f"От: {user.first_name} (@{user.username})\n"
+                         f"Сумма: {amount} ₽\n"
+                         f"Всего: {donations_data['total']} ₽",
+                    parse_mode='Markdown'
+                )
+            except Exception as e:
+                logger.error(f"Не удалось отправить уведомление админу: {e}")
+            return
+
+    # Пересылка сообщений в чате
+    if user_id in active_chats:
+        partner_id = active_chats[user_id]
+        if partner_id in user_data and user_id in user_data[partner_id].blocked_users:
+            await update.message.reply_text("Вы не можете отправить сообщение этому пользователю.")
+            return
+        try:
+            if update.message.reply_to_message:
+                await context.bot.send_message(chat_id=partner_id, text=f"📨 Ответ на ваше сообщение:\n{text}")
+            else:
+                await context.bot.send_message(chat_id=partner_id, text=text)
+        except Exception as e:
+            logger.error(f"Ошибка пересылки: {e}")
+            await update.message.reply_text("Не удалось доставить сообщение. Возможно, собеседник завершил диалог.")
+            await stop_chat_by_id(user_id, partner_id)
+    else:
+        keyboard = [
+            [InlineKeyboardButton("🔍 Найти собеседника", callback_data="search")],
+            [InlineKeyboardButton("💰 Поддержать автора", callback_data="donate")]
+        ]
+        await update.message.reply_text(
+            "Вы не находитесь в диалоге. Начните поиск собеседника!\nИспользуй /help для просмотра всех команд.",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+# ---------- Report / Block ----------
+async def report_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in active_chats:
+        await update.message.reply_text("Вы не находитесь в диалоге!")
+        return
+    partner_id = active_chats[user_id]
+    if partner_id in user_data:
+        user_data[partner_id].reports += 1
+        save_data()
+        if user_data[partner_id].reports >= 3:
+            await context.bot.send_message(
+                chat_id=partner_id,
+                text="⚠️ Вы получили много жалоб. Будьте внимательнее в общении!\nИспользуйте /help для просмотра правил."
+            )
+    await update.message.reply_text(
+        "✅ Жалоба отправлена администрации. Спасибо за помощь!\n"
+        f"Если хотите поддержать автора - перевод на Т-Банк {DONATION_PHONE} ❤️"
+    )
+
+async def block_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in active_chats:
+        await update.message.reply_text("Вы не находитесь в диалоге!")
+        return
+    partner_id = active_chats[user_id]
+    if user_id in user_data:
+        user_data[user_id].blocked_users.add(partner_id)
+        save_data()
+    await stop_chat_by_id(user_id, partner_id)
+    await update.message.reply_text(
+        "🚫 Пользователь заблокирован. Чат завершен.\n"
+        f"Если нравится бот, поддержите автора переводом на Т-Банк {DONATION_PHONE}"
+    )
+
+# ---------- Error handler ----------
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    logger.error(f"Ошибка: {context.error}")
+    if update and update.effective_message:
+        await update.effective_message.reply_text(
+            "❌ Произошла ошибка. Попробуйте позже или используйте /help\n"
+            f"Если хотите поддержать развитие бота - перевод на Т-Банк {DONATION_PHONE}"
+        )
+
+# ---------- Main ----------
+def main():
+    global application
+    load_data()
+    load_donations()
+    application = Application.builder().token(TOKEN).build()
+
+    # Команды
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("search", search_command))
+    application.add_handler(CommandHandler("stop", stop_command))
+    application.add_handler(CommandHandler("next", next_command))
+    application.add_handler(CommandHandler("cancel", cancel_command))
+    application.add_handler(CommandHandler("info", info_command))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("settings", show_settings))
+    application.add_handler(CommandHandler("donate", donate_command))
+    application.add_handler(CommandHandler("top", top_command))
+    application.add_handler(CommandHandler("report", report_user))
+    application.add_handler(CommandHandler("block", block_user))
+
+    # Callback-запросы
+    application.add_handler(CallbackQueryHandler(button_handler))
+    application.add_handler(CallbackQueryHandler(process_paid_confirmation, pattern="^paid_"))
+
+    # Сообщения
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    # Ошибки
+    application.add_error_handler(error_handler)
+
+    logger.info("Бот запущен")
+    logger.info(f"Номер для донатов: {DONATION_PHONE}")
+    logger.info(f"Номер карты: {DONATION_CARD}")
+    logger.info(f"ID администратора: {ADMIN_ID}")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == '__main__':
+    main()
